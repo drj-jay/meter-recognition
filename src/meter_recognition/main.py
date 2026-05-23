@@ -11,12 +11,13 @@
 from __future__ import annotations
 
 import argparse
+import platform
 import sys
 import time
 from collections import Counter, deque
 
-from .config import DEFAULT_CONFIG, STATUS_UNKNOWN, result_message
-from .detector import MeterDetector
+from .config import DEFAULT_CONFIG, STATUS_UNKNOWN, resolve_yolo_model_path, result_message
+from .detector import MeterDetector, load_yolo_model
 
 try:
     import cv2
@@ -84,6 +85,8 @@ class TerminalReporter:
         self.interval_seconds = interval_seconds
         self.last_status: str | None = None
         self.last_time = 0.0
+        self.last_message: str | None = None
+        self.last_message_time = 0.0
 
     def report(self, status: str) -> None:
         """状态变化时立即输出；状态不变时按时间间隔重复输出。"""
@@ -93,6 +96,15 @@ class TerminalReporter:
             print(result_message(status), flush=True)
             self.last_status = status
             self.last_time = now
+
+    def report_message(self, message: str) -> None:
+        """按时间间隔输出识别异常提示，避免无效帧刷屏。"""
+
+        now = time.monotonic()
+        if message != self.last_message or now - self.last_message_time >= self.interval_seconds:
+            print(message, flush=True)
+            self.last_message = message
+            self.last_message_time = now
 
 
 def run_camera(args: argparse.Namespace) -> int:
@@ -108,8 +120,18 @@ def run_camera(args: argparse.Namespace) -> int:
         print("缺少依赖：请先运行 pip install -r requirements.txt")
         return 2
 
+    # YOLOv8 只在启动时加载一次，后续每帧仅用于检测仪表盘 ROI。
+    try:
+        yolo_model_path = resolve_yolo_model_path(DEFAULT_CONFIG)
+        yolo_model = load_yolo_model(yolo_model_path)
+    except RuntimeError as exc:
+        print(str(exc))
+        return 2
+
+    print(f"YOLO 模型已加载：{yolo_model_path}", flush=True)
+
     # detector 负责单帧识别；smoother/reporter 负责实时展示体验。
-    detector = MeterDetector()
+    detector = MeterDetector(yolo_model=yolo_model)
     smoother = StatusSmoother(
         DEFAULT_CONFIG.smoothing_window,
         DEFAULT_CONFIG.smoothing_min_valid_votes,
@@ -117,8 +139,8 @@ def run_camera(args: argparse.Namespace) -> int:
     )
     reporter = TerminalReporter(DEFAULT_CONFIG.print_interval_seconds)
 
-    # args.camera 通常为 0，若电脑有多个摄像头可改为 1、2 等。
-    cap = cv2.VideoCapture(args.camera)
+    # Ubuntu 下既支持摄像头编号 0/1，也支持 /dev/video0 这类设备路径。
+    cap = _open_camera(args.camera)
 
     # width/height 为 0 时不主动设置，使用摄像头默认分辨率。
     if args.width > 0:
@@ -146,6 +168,8 @@ def run_camera(args: argparse.Namespace) -> int:
                 return 2
 
             # 对实时结果做多数投票，再按固定格式输出中文结果。
+            if result.reason in {"未检测到仪表盘", "仪表盘 ROI 无效", "未检测到指针"}:
+                reporter.report_message(result.reason)
             stable_status = smoother.update(result.status)
             reporter.report(stable_status)
             # 视频流左上角也显示同一个投票后的状态，避免和终端输出不一致。
@@ -159,7 +183,7 @@ def run_camera(args: argparse.Namespace) -> int:
     finally:
         # 无论正常退出还是中途错误，都释放摄像头和窗口资源。
         cap.release()
-        cv2.destroyAllWindows()
+        _destroy_windows()
 
     return 0
 
@@ -175,13 +199,48 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
     camera_parser = subparsers.add_parser("camera", help="摄像头实时识别")
-    camera_parser.add_argument("--camera", type=int, default=0, help="摄像头编号，默认 0")
+    camera_parser.add_argument(
+        "--camera",
+        default="0",
+        help="摄像头编号或设备路径，默认 0；Ubuntu 可写 /dev/video0",
+    )
     camera_parser.add_argument("--width", type=int, default=1280, help="摄像头宽度，0 表示不设置")
     camera_parser.add_argument("--height", type=int, default=720, help="摄像头高度，0 表示不设置")
     camera_parser.add_argument("--window-name", default="Meter Recognition", help="窗口名称")
     camera_parser.set_defaults(func=run_camera)
 
     return parser
+
+
+def _parse_camera_source(camera: str):
+    """把命令行摄像头参数转换为 OpenCV 可接受的来源。"""
+
+    camera_text = str(camera).strip()
+    if camera_text.isdigit():
+        return int(camera_text)
+    return camera_text
+
+
+def _open_camera(camera: str):
+    """跨平台打开摄像头。
+
+    Ubuntu 22.04 上 USB 摄像头通常走 V4L2 后端，显式指定后端能减少打不开、
+    分辨率设置不生效等问题；字符串设备路径则交给 OpenCV 自行处理。
+    """
+
+    source = _parse_camera_source(camera)
+    if isinstance(source, int) and platform.system().lower() == "linux":
+        return cv2.VideoCapture(source, cv2.CAP_V4L2)
+    return cv2.VideoCapture(source)
+
+
+def _destroy_windows() -> None:
+    """关闭 OpenCV 窗口，兼容无 GUI 后端的环境。"""
+
+    try:
+        cv2.destroyAllWindows()
+    except cv2.error:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:

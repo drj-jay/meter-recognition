@@ -1,21 +1,21 @@
-"""基于传统 OpenCV 的圆形表计识别核心模块。
+"""YOLOv8 ROI + 传统 OpenCV 的圆形表计识别核心模块。
 
 主要流程：
-1. 缩放输入画面，保证实时速度；
-2. 用霍夫圆优先定位仪表盘圆形区域；
-3. 提取仪表盘 ROI；
-4. 在 ROI 中用 HSV 分割红/黄/绿颜色区域；
-5. 在 ROI 中用 Canny + HoughLinesP 寻找穿过圆心的指针；
-6. 沿指针方向延伸到半径 0.8 倍处建立采样圆；
-7. 统计采样圆内红/黄/绿像素数量，并只用颜色投票判断状态。
+1. 用 YOLOv8 检测仪表盘 bbox 并裁剪 ROI；
+2. 在 YOLO ROI 内用传统 CV 定位表盘圆心和半径；
+3. 在 ROI 中用 HSV 分割红/黄/绿颜色区域；
+4. 在 ROI 中用 Canny + HoughLinesP 寻找穿过圆心的指针；
+5. 沿指针方向延伸到半径 0.8 倍处建立采样圆；
+6. 统计采样圆内红/黄/绿像素数量，并只用颜色投票判断状态。
 
-整个模块不使用深度学习模型，便于解释、调参和比赛现场快速修改。
+YOLOv8 只负责找仪表盘位置，不直接判断偏高、偏低或正常。
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .config import (
     COLOR_TO_STATUS,
@@ -41,6 +41,129 @@ except ImportError as exc:  # pragma: no cover - handled at runtime.
     _CV_IMPORT_ERROR = exc
 else:
     _CV_IMPORT_ERROR = None
+
+
+MeterBBox = tuple[int, int, int, int, float]
+
+
+def load_yolo_model(model_path: str | Path):
+    """加载 YOLOv8 仪表盘检测模型。
+
+    模型只在程序启动时加载一次；如果模型或依赖不可用，抛出中文错误，
+    由 main.py 统一输出并退出。
+    """
+
+    path = Path(model_path)
+    if not path.exists():
+        raise RuntimeError(f"YOLO 模型文件不存在：{path}")
+
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:  # pragma: no cover - depends on runtime env.
+        raise RuntimeError("缺少依赖：请先运行 pip install -r requirements.txt") from exc
+
+    try:
+        return YOLO(str(path))
+    except Exception as exc:  # pragma: no cover - model loading depends on torch/weights.
+        raise RuntimeError(f"YOLO 模型加载失败：{exc}") from exc
+
+
+def detect_meter_bbox(frame, model, conf_thres: float = 0.5) -> MeterBBox | None:
+    """使用 YOLOv8 检测仪表盘 bbox。
+
+    返回置信度最高且面积有效的 bbox: (x1, y1, x2, y2, conf)。
+    x2/y2 按图像坐标的右下角点处理，后续裁剪时会包含该点。
+    """
+
+    _require_opencv()
+    if frame is None or frame.size == 0:
+        return None
+
+    results = model.predict(frame, conf=conf_thres, verbose=False)
+    if not results:
+        return None
+
+    boxes = getattr(results[0], "boxes", None)
+    if boxes is None or len(boxes) == 0:
+        return None
+
+    xyxy = boxes.xyxy.detach().cpu().numpy()
+    confs = boxes.conf.detach().cpu().numpy()
+    best_bbox = None
+    best_conf = -1.0
+    for coords, conf in zip(xyxy, confs):
+        if float(conf) < conf_thres:
+            continue
+        x1, y1, x2, y2 = [float(v) for v in coords[:4]]
+        if x2 <= x1 or y2 <= y1:
+            continue
+        if float(conf) > best_conf:
+            best_conf = float(conf)
+            best_bbox = (
+                int(round(x1)),
+                int(round(y1)),
+                int(round(x2)),
+                int(round(y2)),
+                float(conf),
+            )
+    return best_bbox
+
+
+def expand_and_clip_bbox(
+    bbox: MeterBBox,
+    frame_shape,
+    expand_ratio: float = 0.08,
+) -> MeterBBox | None:
+    """对 YOLO bbox 进行外扩，并限制在图像边界内。"""
+
+    if bbox is None:
+        return None
+
+    h, w = frame_shape[:2]
+    x1, y1, x2, y2, conf = bbox
+    box_w = x2 - x1
+    box_h = y2 - y1
+    if box_w <= 0 or box_h <= 0 or w <= 0 or h <= 0:
+        return None
+
+    expand_x = box_w * expand_ratio
+    expand_y = box_h * expand_ratio
+    new_x1 = max(0, int(math.floor(x1 - expand_x)))
+    new_y1 = max(0, int(math.floor(y1 - expand_y)))
+    new_x2 = min(w - 1, int(math.ceil(x2 + expand_x)))
+    new_y2 = min(h - 1, int(math.ceil(y2 + expand_y)))
+    if new_x2 <= new_x1 or new_y2 <= new_y1:
+        return None
+    return (new_x1, new_y1, new_x2, new_y2, conf)
+
+
+def crop_meter_roi(
+    frame,
+    bbox: MeterBBox,
+    min_width: int = 80,
+    min_height: int = 80,
+):
+    """根据 bbox 从原图裁剪仪表盘 ROI。
+
+    返回 (roi, offset)，offset 是 ROI 左上角在原图中的坐标。
+    ROI 无效时返回 (None, (0, 0))，调用方输出中文提示并跳过当前帧。
+    """
+
+    _require_opencv()
+    if frame is None or bbox is None:
+        return None, (0, 0)
+
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2, _conf = bbox
+    if x1 < 0 or y1 < 0 or x2 >= w or y2 >= h:
+        return None, (0, 0)
+    if x2 - x1 + 1 < min_width or y2 - y1 + 1 < min_height:
+        return None, (0, 0)
+
+    roi = frame[y1 : y2 + 1, x1 : x2 + 1].copy()
+    if roi.size == 0:
+        return None, (0, 0)
+    return roi, (x1, y1)
 
 
 @dataclass(frozen=True)
@@ -91,6 +214,7 @@ class DetectionResult:
     sample_center: tuple[int, int] | None = None
     sample_radius: int = 0
     color_scores: dict[str, int] = field(default_factory=dict)
+    yolo_bbox: MeterBBox | None = None
 
 
 class MeterDetector:
@@ -100,10 +224,11 @@ class MeterDetector:
     就能拿到结构化识别结果和已经画好标注的图像。
     """
 
-    def __init__(self, config: DetectorConfig = DEFAULT_CONFIG) -> None:
+    def __init__(self, config: DetectorConfig = DEFAULT_CONFIG, yolo_model=None) -> None:
         # 配置只保留传统视觉阈值、采样位置和投票窗口等参数；
         # 状态分类完全依赖“指针方向 + 颜色采样”。
         self.config = config
+        self.yolo_model = yolo_model
         self._last_circle: GaugeCircle | None = None
         self._circle_miss_count = 0
 
@@ -119,19 +244,98 @@ class MeterDetector:
             result = DetectionResult(STATUS_UNKNOWN, 0.0, "输入图像为空")
             return result, frame
 
-        # 先缩放再检测：减少计算量，也让阈值更稳定。
+        if self.yolo_model is not None:
+            return self._detect_by_yolo_roi(frame)
+
+        # 兼容无 YOLO 模型的调试场景：沿用原来的全图霍夫圆流程。
+        return self._detect_by_full_frame_circle(frame)
+
+    def _detect_by_full_frame_circle(self, frame):
+        """原始全图霍夫圆定位流程，作为无 YOLO 模型时的调试兜底。"""
+
         working = self._resize(frame)
 
-        # 第一步：定位仪表盘外圆。没有圆就无法可靠建立 ROI 和采样方向。
         raw_circle = self._detect_circle(working)
         circle = self._stable_circle(raw_circle)
         if circle is None:
             result = DetectionResult(STATUS_UNKNOWN, 0.0, "未检测到仪表盘")
             return result, self.annotate(working, result)
 
-        # 第二步：裁剪出仪表盘 ROI。后续颜色分割和指针检测都在 ROI 内完成，
-        # 可以减少背景边缘、桌面纹理等无关区域的干扰。
         roi, roi_circle, roi_origin = self._extract_meter_roi(working, circle)
+        return self._recognize_from_roi(
+            display_frame=working,
+            roi=roi,
+            roi_circle=roi_circle,
+            roi_origin=roi_origin,
+            circle=circle,
+            yolo_bbox=None,
+        )
+
+    def _detect_by_yolo_roi(self, frame):
+        """先用 YOLOv8 找仪表盘 ROI，再复用传统 CV 判断指针状态。"""
+
+        raw_bbox = detect_meter_bbox(frame, self.yolo_model, self.config.yolo_conf_thres)
+        if raw_bbox is None:
+            result = DetectionResult(STATUS_UNKNOWN, 0.0, "未检测到仪表盘")
+            return result, self.annotate(frame, result)
+
+        bbox = expand_and_clip_bbox(raw_bbox, frame.shape, self.config.yolo_roi_expand_ratio)
+        if bbox is None:
+            result = DetectionResult(STATUS_UNKNOWN, 0.0, "仪表盘 ROI 无效")
+            return result, self.annotate(frame, result)
+
+        roi, roi_origin = crop_meter_roi(
+            frame,
+            bbox,
+            self.config.min_roi_width,
+            self.config.min_roi_height,
+        )
+        if roi is None:
+            result = DetectionResult(STATUS_UNKNOWN, 0.0, "仪表盘 ROI 无效", yolo_bbox=bbox)
+            return result, self.annotate(frame, result)
+
+        # YOLO 已经完成全图定位。这里仅在裁剪后的 ROI 内寻找表盘圆，
+        # 用于获得圆心和半径，后续指针检测与颜色采样逻辑保持不变。
+        raw_roi_circle = self._detect_circle(roi)
+        if raw_roi_circle is None:
+            result = DetectionResult(STATUS_UNKNOWN, 0.0, "未检测到仪表盘", yolo_bbox=bbox)
+            return result, self.annotate(frame, result)
+
+        raw_global_circle = self._circle_to_frame(raw_roi_circle, roi_origin)
+        circle = self._stable_circle(raw_global_circle)
+        if circle is None:
+            result = DetectionResult(STATUS_UNKNOWN, 0.0, "未检测到仪表盘", yolo_bbox=bbox)
+            return result, self.annotate(frame, result)
+
+        roi_circle = GaugeCircle(
+            circle.x - roi_origin[0],
+            circle.y - roi_origin[1],
+            circle.radius,
+        )
+        if not self._circle_center_in_roi(roi_circle, roi):
+            # 如果平滑后的圆心落出当前 YOLO ROI，退回本帧 ROI 内检测到的圆。
+            circle = raw_global_circle
+            roi_circle = raw_roi_circle
+
+        return self._recognize_from_roi(
+            display_frame=frame,
+            roi=roi,
+            roi_circle=roi_circle,
+            roi_origin=roi_origin,
+            circle=circle,
+            yolo_bbox=bbox,
+        )
+
+    def _recognize_from_roi(
+        self,
+        display_frame,
+        roi,
+        roi_circle: GaugeCircle,
+        roi_origin: tuple[int, int],
+        circle: GaugeCircle,
+        yolo_bbox: MeterBBox | None,
+    ):
+        """复用已有 ROI 内传统视觉流程识别指针和状态。"""
 
         # 第三步：在 ROI 内预先分割红、黄、绿三张 mask，分类时只统计 mask 像素。
         color_masks = self._build_color_masks(roi, roi_circle)
@@ -144,8 +348,9 @@ class MeterDetector:
                 0.0,
                 "未检测到指针",
                 circle=circle,
+                yolo_bbox=yolo_bbox,
             )
-            return result, self.annotate(working, result)
+            return result, self.annotate(display_frame, result)
         needle = self._needle_to_frame(roi_needle, roi_origin)
 
         # 第五步：沿指针方向延伸到 0.8R 处建立采样小圆。
@@ -177,8 +382,9 @@ class MeterDetector:
             sample_center=sample_center,
             sample_radius=sample_radius,
             color_scores=color_scores,
+            yolo_bbox=yolo_bbox,
         )
-        return result, self.annotate(working, result)
+        return result, self.annotate(display_frame, result)
 
     def annotate(self, frame, result: DetectionResult):
         """把识别信息画到图像上，用于录屏展示。
@@ -191,6 +397,20 @@ class MeterDetector:
             return frame
 
         image = frame.copy()
+        if result.yolo_bbox is not None:
+            # 蓝色矩形：YOLOv8 检测到并外扩后的仪表盘 ROI。
+            x1, y1, x2, y2, conf = result.yolo_bbox
+            cv2.rectangle(image, (x1, y1), (x2, y2), (255, 80, 0), 2)
+            cv2.putText(
+                image,
+                f"YOLO {conf:.2f}",
+                (x1, max(18, y1 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 80, 0),
+                2,
+            )
+
         if result.circle is not None:
             # 绿色圆：仪表盘外轮廓；红点：圆心。
             center = (result.circle.x, result.circle.y)
@@ -316,6 +536,18 @@ class MeterDetector:
             tip_y=needle.tip_y + oy,
             score=needle.score,
         )
+
+    def _circle_to_frame(self, circle: GaugeCircle, origin: tuple[int, int]) -> GaugeCircle:
+        """把 ROI 坐标系中的表盘圆平移回整张图坐标系。"""
+
+        ox, oy = origin
+        return GaugeCircle(circle.x + ox, circle.y + oy, circle.radius)
+
+    def _circle_center_in_roi(self, circle: GaugeCircle, roi) -> bool:
+        """检查圆心是否仍位于当前 YOLO ROI 内。"""
+
+        h, w = roi.shape[:2]
+        return 0 <= circle.x < w and 0 <= circle.y < h and circle.radius > 0
 
     def _build_color_masks(self, roi, circle: GaugeCircle) -> dict[str, np.ndarray]:
         """在仪表盘 ROI 内用 HSV 阈值生成 red/yellow/green 三张 mask。

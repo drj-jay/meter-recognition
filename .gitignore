@@ -44,8 +44,14 @@ desktop.ini
 # Runtime outputs, datasets, and large media generated during debugging
 outputs/
 data/
+runs/
 *.mp4
 *.avi
 *.mov
 *.mkv
 
+# Model weights and exported inference artifacts
+model/*.pt
+model/*.pth
+model/*.onnx
+model/*.engine

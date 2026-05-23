@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import platform
 import sys
 from pathlib import Path
 
@@ -44,7 +45,11 @@ def _noop(_value: int) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="表计红黄绿 HSV mask 实时调试脚本")
-    parser.add_argument("--camera", type=int, default=0, help="摄像头编号，默认 0")
+    parser.add_argument(
+        "--camera",
+        default="0",
+        help="摄像头编号或设备路径，默认 0；Ubuntu 可写 /dev/video0",
+    )
     parser.add_argument("--width", type=int, default=1280, help="摄像头宽度，0 表示不设置")
     parser.add_argument("--height", type=int, default=720, help="摄像头高度，0 表示不设置")
     parser.add_argument("--mirror", action="store_true", help="左右镜像显示摄像头画面")
@@ -208,7 +213,7 @@ def run(args: argparse.Namespace) -> int:
         print("缺少依赖：请先运行 pip install -r requirements.txt")
         return 2
 
-    cap = cv2.VideoCapture(args.camera)
+    cap = open_camera(args.camera)
     if args.width > 0:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
     if args.height > 0:
@@ -251,9 +256,36 @@ def run(args: argparse.Namespace) -> int:
                 save_hsv_ranges_to_config(ranges)
     finally:
         cap.release()
-        cv2.destroyAllWindows()
+        destroy_windows()
 
     return 0
+
+
+def parse_camera_source(camera: str):
+    """把摄像头参数转换为 OpenCV 可接受的来源。"""
+
+    camera_text = str(camera).strip()
+    if camera_text.isdigit():
+        return int(camera_text)
+    return camera_text
+
+
+def open_camera(camera: str):
+    """跨平台打开摄像头，Ubuntu 数字编号优先使用 V4L2 后端。"""
+
+    source = parse_camera_source(camera)
+    if isinstance(source, int) and platform.system().lower() == "linux":
+        return cv2.VideoCapture(source, cv2.CAP_V4L2)
+    return cv2.VideoCapture(source)
+
+
+def destroy_windows() -> None:
+    """关闭 OpenCV 窗口，兼容无 GUI 后端的环境。"""
+
+    try:
+        cv2.destroyAllWindows()
+    except cv2.error:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:

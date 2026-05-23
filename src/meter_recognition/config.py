@@ -8,6 +8,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# YOLOv8 只用于检测仪表盘 bbox，不参与状态分类。
+# 项目约定模型路径为 model/best.pt。
+YOLO_MODEL_PATH = PROJECT_ROOT / "model" / "best.pt"
+YOLO_CONF_THRES = 0.50
+YOLO_ROI_EXPAND_RATIO = 0.08
+MIN_ROI_WIDTH = 80
+MIN_ROI_HEIGHT = 80
 
 # 终端输出和识别结果统一使用下面四个中文状态。
 # 如果比赛要求修改输出文字，只需要改这里和 result_message()。
@@ -115,8 +126,25 @@ class DetectorConfig:
     # 终端中文输出的最短间隔，避免每秒刷出几十行。
     print_interval_seconds: float = 1.0
 
+    # YOLOv8 仪表盘 ROI 检测参数。YOLO 只负责找表盘位置；
+    # 指针识别、颜色采样和状态判断仍由 OpenCV 传统视觉完成。
+    yolo_model_path: Path = YOLO_MODEL_PATH
+    yolo_conf_thres: float = YOLO_CONF_THRES
+    yolo_roi_expand_ratio: float = YOLO_ROI_EXPAND_RATIO
+    min_roi_width: int = MIN_ROI_WIDTH
+    min_roi_height: int = MIN_ROI_HEIGHT
+
 
 DEFAULT_CONFIG = DetectorConfig()
+
+
+def resolve_yolo_model_path(config: DetectorConfig = DEFAULT_CONFIG) -> Path:
+    """返回可用的 YOLOv8 模型路径。
+
+    项目统一使用 model/best.pt，禁止写死个人电脑绝对路径。
+    """
+
+    return config.yolo_model_path
 
 
 def result_message(status: str) -> str:
