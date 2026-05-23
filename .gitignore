@@ -51,7 +51,7 @@ runs/
 *.mkv
 
 # Model weights and exported inference artifacts
-model/*.pt
-model/*.pth
-model/*.onnx
-model/*.engine
+*.pt
+*.pth
+*.onnx
+*.engine
